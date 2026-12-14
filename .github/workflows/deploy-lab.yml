@@ -1,0 +1,31 @@
+name: Deploy lab stack
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lakehouse-lab-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/master'
+    runs-on: [self-hosted, lakehouse-server]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Deploy Compose stack
+        env:
+          LAKEHOUSE_ENV_FILE: ${{ vars.LAKEHOUSE_ENV_FILE }}
+        run: python scripts/deploy.py

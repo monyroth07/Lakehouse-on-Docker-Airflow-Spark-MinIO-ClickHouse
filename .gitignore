@@ -1,0 +1,25 @@
+# Local environment variables and credentials
+.env
+.env.*
+!.env.example
+/
+
+# Airflow runtime logs
+/logs/*
+!/logs/.gitkeep
+
+# Python-generated files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local editor configuration
+.vscode/settings.json
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+
+# Sample file 
+.data/inbox/

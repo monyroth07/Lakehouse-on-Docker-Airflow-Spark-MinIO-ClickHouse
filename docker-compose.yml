@@ -1,0 +1,303 @@
+name: ${COMPOSE_PROJECT_NAME:-lakehouse}
+
+x-spark-build: &spark-build
+  context: .
+  dockerfile: spark/Dockerfile
+  args:
+    PYTHON_VERSION: ${PYTHON_VERSION}
+    SPARK_BASE_IMAGE: ${SPARK_BASE_IMAGE}
+    JAVA_IMAGE: ${JAVA_IMAGE}
+    MAVEN_REPO: ${MAVEN_REPO}
+
+x-spark-env: &spark-env
+  SPARK_S3_ACCESS_KEY: ${MINIO_SPARK_ACCESS_KEY}
+  SPARK_S3_SECRET_KEY: ${MINIO_SPARK_SECRET_KEY}
+
+x-spark-common: &spark-common
+  build: *spark-build
+  image: lakehouse/spark:${SPARK_VERSION}-py${PYTHON_VERSION}
+  init: true
+  restart: unless-stopped
+  environment: *spark-env
+  volumes:
+    - ./jobs:/opt/spark/jobs:ro
+    - ./data/inbox:/opt/lakehouse/inbox:ro
+  networks:
+    - lakehouse
+
+x-airflow-env: &airflow-env
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${POSTGRES_PASSWORD}@postgres/airflow
+  AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+  AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
+  AIRFLOW__API__SECRET_KEY: ${AIRFLOW_API_SECRET_KEY}
+  AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+  AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+  AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+  AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+  AIRFLOW__LOGGING__REMOTE_LOGGING: "true"
+  AIRFLOW__LOGGING__REMOTE_BASE_LOG_FOLDER: s3://airflow-logs/tasks
+  AIRFLOW__LOGGING__REMOTE_LOG_CONN_ID: minio_airflow
+  AIRFLOW_CONN_SPARK_DEFAULT: '{"conn_type": "spark", "host": "spark://spark-master", "port": 7077, "extra": {"deploy-mode": "client"}}'
+  AIRFLOW_CONN_MINIO_AIRFLOW: '{"conn_type": "aws", "login": "${MINIO_AIRFLOW_ACCESS_KEY}", "password": "${MINIO_AIRFLOW_SECRET_KEY}", "extra": {"endpoint_url": "http://minio:9000", "region_name": "us-east-1", "config_kwargs": {"s3": {"addressing_style": "path"}}}}'
+  AIRFLOW_CONN_CLICKHOUSE_DEFAULT: '{"conn_type": "generic", "host": "clickhouse", "port": 8123, "login": "airflow", "password": "${CLICKHOUSE_AIRFLOW_PASSWORD}", "schema": "lakehouse"}'
+  SPARK_S3_ACCESS_KEY: ${MINIO_SPARK_ACCESS_KEY}
+  SPARK_S3_SECRET_KEY: ${MINIO_SPARK_SECRET_KEY}
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: airflow/Dockerfile
+    args:
+      AIRFLOW_VERSION: ${AIRFLOW_VERSION}
+      PYTHON_VERSION: ${PYTHON_VERSION}
+      SPARK_VERSION: ${SPARK_VERSION}
+      JAVA_IMAGE: ${JAVA_IMAGE}
+      MAVEN_REPO: ${MAVEN_REPO}
+  image: lakehouse/airflow:${AIRFLOW_VERSION}-spark${SPARK_VERSION}-py${PYTHON_VERSION}
+  user: "${AIRFLOW_UID}:0"
+  restart: unless-stopped
+  environment: *airflow-env
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./jobs:/opt/airflow/jobs:ro
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./data/inbox:/opt/lakehouse/inbox:ro
+  networks:
+    - lakehouse
+
+x-airflow-depends: &airflow-depends
+  postgres:
+    condition: service_healthy
+  minio-init:
+    condition: service_completed_successfully
+  airflow-init:
+    condition: service_completed_successfully
+
+services:
+  minio:
+    image: ${MINIO_IMAGE}
+    hostname: minio
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "${MINIO_API_PORT}:9000"
+      - "${MINIO_CONSOLE_PORT}:9001"
+    volumes:
+      - minio-data:/data
+    networks:
+      - lakehouse
+
+  minio-init:
+    image: ${MC_IMAGE}
+    entrypoint: ["/bin/sh", "/minio/init.sh"]
+    restart: "no"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_SPARK_ACCESS_KEY: ${MINIO_SPARK_ACCESS_KEY}
+      MINIO_SPARK_SECRET_KEY: ${MINIO_SPARK_SECRET_KEY}
+      MINIO_CLICKHOUSE_ACCESS_KEY: ${MINIO_CLICKHOUSE_ACCESS_KEY}
+      MINIO_CLICKHOUSE_SECRET_KEY: ${MINIO_CLICKHOUSE_SECRET_KEY}
+      MINIO_AIRFLOW_ACCESS_KEY: ${MINIO_AIRFLOW_ACCESS_KEY}
+      MINIO_AIRFLOW_SECRET_KEY: ${MINIO_AIRFLOW_SECRET_KEY}
+    volumes:
+      - ./minio:/minio:ro
+    depends_on:
+      - minio
+    networks:
+      - lakehouse
+
+  spark-master:
+    <<: *spark-common
+    hostname: spark-master
+    command: ["spark-class", "org.apache.spark.deploy.master.Master", "--host", "spark-master", "--port", "7077", "--webui-port", "8080"]
+    ports:
+      - "${SPARK_MASTER_PORT}:7077"
+      - "${SPARK_MASTER_UI_PORT}:8080"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080', timeout=5)"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+
+  spark-worker-1:
+    <<: *spark-common
+    hostname: spark-worker-1
+    command: ["spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--cores", "${SPARK_WORKER_CORES}", "--memory", "${SPARK_WORKER_MEMORY}", "--webui-port", "8081"]
+    environment:
+      <<: *spark-env
+      SPARK_WORKER_OPTS: "-Dspark.worker.cleanup.enabled=true -Dspark.worker.cleanup.appDataTtl=86400"
+    ports:
+      - "${SPARK_WORKER1_UI_PORT}:8081"
+    depends_on:
+      spark-master:
+        condition: service_healthy
+
+  spark-worker-2:
+    <<: *spark-common
+    hostname: spark-worker-2
+    command: ["spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077", "--cores", "${SPARK_WORKER_CORES}", "--memory", "${SPARK_WORKER_MEMORY}", "--webui-port", "8081"]
+    environment:
+      <<: *spark-env
+      SPARK_WORKER_OPTS: "-Dspark.worker.cleanup.enabled=true -Dspark.worker.cleanup.appDataTtl=86400"
+    ports:
+      - "${SPARK_WORKER2_UI_PORT}:8081"
+    depends_on:
+      spark-master:
+        condition: service_healthy
+
+  spark-history:
+    <<: *spark-common
+    hostname: spark-history
+    command: ["spark-class", "org.apache.spark.deploy.history.HistoryServer"]
+    ports:
+      - "${SPARK_HISTORY_UI_PORT}:18080"
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+
+  clickhouse:
+    image: ${CLICKHOUSE_IMAGE}
+    hostname: clickhouse
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_ADMIN_PASSWORD: ${CLICKHOUSE_ADMIN_PASSWORD}
+      CLICKHOUSE_AIRFLOW_PASSWORD: ${CLICKHOUSE_AIRFLOW_PASSWORD}
+      CH_MINIO_ACCESS_KEY: ${MINIO_CLICKHOUSE_ACCESS_KEY}
+      CH_MINIO_SECRET_KEY: ${MINIO_CLICKHOUSE_SECRET_KEY}
+    ports:
+      - "${CLICKHOUSE_HTTP_PORT}:8123"
+      - "${CLICKHOUSE_NATIVE_PORT}:9000"
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/config.d/minio-lakehouse.xml:/etc/clickhouse-server/config.d/minio-lakehouse.xml:ro
+      - ./clickhouse/users.d/lakehouse-users.xml:/etc/clickhouse-server/users.d/lakehouse-users.xml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user admin --password \"$$CLICKHOUSE_ADMIN_PASSWORD\" --query 'SELECT 1'"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    networks:
+      - lakehouse
+
+  postgres:
+    image: ${POSTGRES_IMAGE}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow", "-d", "airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - lakehouse
+
+  airflow-init:
+    <<: *airflow-common
+    user: "0:0"
+    restart: "no"
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -p /opt/airflow/logs /opt/airflow/dags /opt/airflow/plugins
+        chown -R "${AIRFLOW_UID}:0" /opt/airflow/logs /opt/airflow/dags /opt/airflow/plugins
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  airflow-apiserver:
+    <<: *airflow-common
+    hostname: airflow-apiserver
+    command: api-server
+    ports:
+      - "${AIRFLOW_UI_PORT}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on: *airflow-depends
+
+  airflow-scheduler:
+    <<: *airflow-common
+    hostname: airflow-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      <<: *airflow-depends
+      spark-master:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    hostname: airflow-dag-processor
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type DagProcessorJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on: *airflow-depends
+
+  airflow-triggerer:
+    <<: *airflow-common
+    hostname: airflow-triggerer
+    command: triggerer
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type TriggererJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on: *airflow-depends
+
+volumes:
+  minio-data:
+  clickhouse-data:
+  postgres-data:
+
+networks:
+  lakehouse:
+    name: lakehouse

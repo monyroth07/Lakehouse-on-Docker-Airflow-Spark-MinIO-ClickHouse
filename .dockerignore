@@ -1,0 +1,9 @@
+logs
+dags
+jobs
+plugins
+minio
+clickhouse
+*.md
+.env
+.env.*
